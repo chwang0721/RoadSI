@@ -1,0 +1,11 @@
+train:
+  lr: 0.0003
+  epochs: 1000
+  batch_size: 1024
+
+model:
+  channel_size: 128
+
+diffusion:
+  ref_train_steps: 500
+  ref_sampling_steps: 50

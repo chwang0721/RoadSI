@@ -1,0 +1,18 @@
+train:
+  lr: 0.0003
+  epochs: 1000
+  batch_size: 1024
+
+model:
+  channel_size: 128
+  space_lambda_gamma: 0.3
+  time_lambda_gamma: 0.05
+  time_residual_num: 2
+  lambda_rho: 0.5
+  k: 5
+  search_mode: kdtree
+
+diffusion:
+  ref_train_steps: 500
+  ref_sampling_steps: 50
+  si_steps: 50
