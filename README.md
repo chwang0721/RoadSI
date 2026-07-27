@@ -14,7 +14,7 @@ pip install -r requirements.txt
 
 ### 2. Data Preparation
 
-1. Download the preprocessed datasets from [Google Drive](https://drive.google.com/drive/folders/1rYG2pqUmC1vM6HXTc78FCrEpb7EPrU-p?usp=drive_link).
+1. Download the preprocessed datasets from [Google Drive](https://drive.google.com/drive/folders/16nMOH4J2okcKouq6PjMVF_DIdi2E2lWi?usp=drive_link).
 2. Place the dataset folders under `./data`.
 
 ## Project Structure

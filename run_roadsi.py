@@ -1,6 +1,7 @@
 """Train and evaluate RoadSI's factorized spatial and temporal refiners."""
 
 import argparse
+import math
 import os
 
 import torch
@@ -20,6 +21,7 @@ from utils import (
     evaluation,
     load_ref_model,
     neutral_time_value,
+    prepare_evaluation_reference,
     roadsi_checkpoint_path,
     roadsi_log_path,
     road_radii,
@@ -30,6 +32,15 @@ from utils import (
     segment_distances_km_torch,
     time_condition_features,
 )
+
+
+def selection_score(metrics):
+    """Combine spatial fidelity and relative travel-time JSD for selection."""
+    rel_time = metrics["rel_travel_time_jsd"]
+    if not math.isfinite(rel_time):
+        return float("-inf")
+    return float(metrics["pattern_score"] - 100 * rel_time)
+
 
 def save_checkpoint(model_path, spatial_model, time_model):
     """Save both DDP-wrapped model states in one RoadSI checkpoint."""
@@ -59,12 +70,12 @@ def build_time_model(device, configs, cond_dim):
     return DDP(model, device_ids=[device.index], output_device=device.index)
 
 
-def generate_test_space(spatial_model, ref_model, ddim, testData, mean_tensor, std_tensor, alphas, steps, device):
-    """Sample reference paths and refine them with the spatial ODE on one rank."""
+def generate_eval_space(spatial_model, ref_model, ddim, evalData, mean_tensor, std_tensor, alphas, steps, device):
+    """Sample reference paths and refine one validation/test split on one rank."""
     spatial_model.eval()
     local_gen_space = []
     with torch.inference_mode():
-        for trajs in testData:
+        for trajs in evalData:
             trajs = (trajs.to(device, non_blocking=True) - mean_tensor) / std_tensor
             ref_trajs = sample_reference(ref_model, ddim, trajs, steps, alphas)
             gen_space = spatial_model.module.ode_ve_road(ref_trajs) * std_tensor + mean_tensor
@@ -134,38 +145,47 @@ def generate_temporal_trajs(time_model, spatial_trajs, time_stats, time_prior, b
     return torch.cat(local_gen_trajs, dim=0)
 
 
-def evaluate_roadsi(spatial_model, time_model, ref_model, ddim, testData, test_trajs,
+def evaluate_roadsi(spatial_model, time_model, ref_model, ddim, evalData, eval_trajs,
                     mean_tensor, std_tensor, time_stats, time_prior, alphas, steps,
-                    device, dataset, logger):
+                    device, dataset, logger, real_eval_stats=None):
     """Run the factorized generator and compute metrics on rank 0."""
-    local_test_space = generate_test_space(
-        spatial_model, ref_model, ddim, testData, mean_tensor, std_tensor, alphas, steps, device
+    local_eval_space = generate_eval_space(
+        spatial_model, ref_model, ddim, evalData, mean_tensor, std_tensor, alphas, steps, device
     )
-    local_gen_trajs = generate_temporal_trajs(time_model, local_test_space, time_stats, time_prior, testData.batch_size)
+    local_gen_trajs = generate_temporal_trajs(
+        time_model, local_eval_space, time_stats, time_prior, evalData.batch_size
+    )
     all_gen_trajs = gather_trajs(local_gen_trajs)
 
     if dist.get_rank() != 0:
         return None
 
-    # Remove DistributedSampler padding before comparing with the full test set.
-    all_gen_trajs = all_gen_trajs[:len(test_trajs)]
-    real_trajs = test_trajs.numpy()
-    return evaluation(all_gen_trajs, real_trajs, dataset, logger)
+    # Remove DistributedSampler padding before comparing with the full split.
+    all_gen_trajs = all_gen_trajs[:len(eval_trajs)]
+    real_trajs = eval_trajs.numpy()
+    return evaluation(all_gen_trajs, real_trajs, dataset, logger, real_eval_stats)
 
 
-def train(spatial_model, time_model, trainData, mean_tensor, std_tensor,
-          time_stats, time_prior, device, logger, model_path, lr, epochs):
+def train(spatial_model, time_model, ref_model, ddim, trainData, valData, val_trajs,
+          mean_tensor, std_tensor, time_stats, time_prior, alphas, steps,
+          device, logger, model_path, dataset, lr, epochs):
     """Train the spatial and temporal interpolants with separate optimizers."""
     optimizer_space = optim.AdamW(spatial_model.parameters(), lr=lr)
     optimizer_time = optim.AdamW(time_model.parameters(), lr=lr)
     scheduler_space = optim.lr_scheduler.StepLR(optimizer_space, step_size=500, gamma=0.9)
     scheduler_time = optim.lr_scheduler.StepLR(optimizer_time, step_size=500, gamma=0.9)
     rank = dist.get_rank()
-    spatial_model.train()
-    time_model.train()
+    last_score = float("-inf")
+    saved_checkpoint = False
+    real_eval_stats = (
+        prepare_evaluation_reference(val_trajs.numpy(), dataset)
+        if rank == 0 else None
+    )
 
     for epoch in range(epochs):
         trainData.sampler.set_epoch(epoch)
+        spatial_model.train()
+        time_model.train()
         space_loss_total = 0.0
         time_loss_total = 0.0
 
@@ -200,9 +220,21 @@ def train(spatial_model, time_model, trainData, mean_tensor, std_tensor,
             logger.info(f"Epoch {epoch + 1}, SpaceLoss: {space_loss_total:.5f}, TimeLoss: {time_loss_total:.5f}")
 
         if (epoch + 1) % 100 == 0:
+            metrics = evaluate_roadsi(
+                spatial_model, time_model, ref_model, ddim, valData, val_trajs,
+                mean_tensor, std_tensor, time_stats, time_prior, alphas, steps,
+                device, dataset, logger, real_eval_stats,
+            )
             if rank == 0:
-                save_checkpoint(model_path, spatial_model, time_model)
+                score = selection_score(metrics)
+                if score > last_score:
+                    last_score = score
+                    save_checkpoint(model_path, spatial_model, time_model)
+                    saved_checkpoint = True
             dist.barrier()
+
+    if rank == 0 and not saved_checkpoint:
+        save_checkpoint(model_path, spatial_model, time_model)
 
 
 def test(spatial_model, time_model, ref_model, ddim, testData, test_trajs,
@@ -221,7 +253,7 @@ def test(spatial_model, time_model, ref_model, ddim, testData, test_trajs,
 
 def main():
     """Configure DDP, data, models, and the selected RoadSI run mode."""
-    set_seed(1234)
+    set_seed(123)
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", type=str, default="train", choices=["train", "test"])
     parser.add_argument("--dataset", type=str, default="sz", choices=["sz", "porto", "cd"])
@@ -235,12 +267,15 @@ def main():
     device_num = torch.cuda.device_count()
     batch_size = configs["train"]["batch_size"] // device_num
 
-    trainData, testData, mean_tensor, std_tensor, time_stats, test_trajs, time_prior = dataloader_roadsi_ddp(
-        batch_size, device, args.dataset
+    trainData, evalData, mean_tensor, std_tensor, time_stats, eval_trajs, time_prior = dataloader_roadsi_ddp(
+        batch_size, device, args.dataset, args.mode
     )
 
     spatial_model = build_spatial_model(device, args.dataset, configs, mean_tensor, std_tensor)
     time_model = build_time_model(device, configs, int(time_stats["cond_mean"].numel()))
+    ref_model = load_ref_model(device, args.dataset, configs["model"]["channel_size"])
+    ddim = DDIM(configs["diffusion"]["ref_sampling_steps"], device)
+    alphas, _, _ = ddim.diffusion_config(configs["diffusion"]["ref_train_steps"])
 
     log_path = roadsi_log_path(args.dataset)
     model_path = roadsi_checkpoint_path(args.dataset)
@@ -257,17 +292,15 @@ def main():
 
     if args.mode == "train":
         train(
-            spatial_model, time_model, trainData, mean_tensor, std_tensor,
-            time_stats, time_prior, device, logger, model_path,
+            spatial_model, time_model, ref_model, ddim, trainData, evalData, eval_trajs,
+            mean_tensor, std_tensor, time_stats, time_prior,
+            alphas, configs["diffusion"]["ref_train_steps"],
+            device, logger, model_path, args.dataset,
             configs["train"]["lr"], configs["train"]["epochs"],
         )
     elif args.mode == "test":
-        # The frozen reference model supplies the spatial prior at inference.
-        ref_model = load_ref_model(device, args.dataset, configs["model"]["channel_size"])
-        ddim = DDIM(configs["diffusion"]["ref_sampling_steps"], device)
-        alphas, _, _ = ddim.diffusion_config(configs["diffusion"]["ref_train_steps"])
         test(
-            spatial_model, time_model, ref_model, ddim, testData, test_trajs,
+            spatial_model, time_model, ref_model, ddim, evalData, eval_trajs,
             mean_tensor, std_tensor, time_stats, time_prior,
             alphas, configs["diffusion"]["ref_train_steps"], device, logger,
             model_path, args.dataset,

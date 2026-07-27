@@ -80,9 +80,10 @@ class RoadStochasticInterpolant(nn.Module):
         base_prime = 1 - 2 * t
         return ((self.lambda_gamma ** 2) * f * (base ** (2 * f - 1)) * base_prime).reshape(-1, 1, 1)
 
-    def rho_t(self, t: torch.Tensor):
-        """Return the time-dependent weight of the road score."""
-        return (self.lambda_rho * (t ** self.lambda_power)).reshape(-1, 1, 1)
+    def rho_t(self, t: torch.Tensor) -> torch.Tensor:
+        t = t.clamp(0.0, 1.0)
+        gate = torch.relu(2.0 * t - 1.0)
+        return (self.lambda_rho * t.pow(self.lambda_power) * gate).reshape(-1, 1, 1)
 
     def compute_road_proj(self, xt: torch.Tensor, eps: float = 1e-6):
         """Project every trajectory point onto its locally dominant road edge.

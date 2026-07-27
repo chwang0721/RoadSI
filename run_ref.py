@@ -19,23 +19,34 @@ from utils import (
     dataloader_ddp,
     ddp_average,
     evaluation,
+    prepare_evaluation_reference,
     ref_checkpoint_path,
     spatial_condition,
 )
 
 
-def train(model, ddim, trainData, mean, std,
-          alphas_bar_sqrt, one_minus_alphas_bar_sqrt, steps,
-          device, logger, model_path, lr, epochs):
+def checkpoint_selection_score(metrics):
+    """Use the spatial pattern score to select the reference checkpoint."""
+    return metrics["pattern_score"]
+
+
+def train(model, ddim, trainData, valData, mean, std,
+          alphas_bar_sqrt, one_minus_alphas_bar_sqrt, one_minus_alphas, steps,
+          device, logger, model_path, dataset, lr, epochs):
     """Train the DDP-wrapped reference model with diffusion noise prediction."""
 
     optimizer = optim.AdamW(model.parameters(), lr=lr)
     scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=500, gamma=0.9)
     rank = dist.get_rank()
-    model.train()
+    last_score = float("-inf")
+    saved_checkpoint = False
+    if rank == 0:
+        val_trajs_np = valData.dataset.numpy()
+        real_eval_stats = prepare_evaluation_reference(val_trajs_np, dataset)
 
     for epoch in range(epochs):
         trainData.sampler.set_epoch(epoch)
+        model.train()
         epoch_loss = 0.0
 
         for trajs in trainData:
@@ -56,10 +67,31 @@ def train(model, ddim, trainData, mean, std,
             logger.info(f"Epoch: {epoch + 1}, Loss: {epoch_loss:.5f}")
 
         if (epoch + 1) % 100 == 0:
+            model.eval()
+            local_gen_trajs = []
+            with torch.inference_mode():
+                for trajs in valData:
+                    _, gen_trajs = sample_batch(
+                        model, ddim, trajs, one_minus_alphas, steps, mean, std, device
+                    )
+                    local_gen_trajs.append(gen_trajs)
+
+            all_gen_trajs = gather_trajs(torch.cat(local_gen_trajs, dim=0))
             if rank == 0:
-                torch.save(model.module.state_dict(), model_path)
+                all_gen_trajs = all_gen_trajs[:len(val_trajs_np)]
+                metrics = evaluation(
+                    all_gen_trajs, val_trajs_np, dataset, logger, real_eval_stats
+                )
+                score = checkpoint_selection_score(metrics)
+                if score > last_score:
+                    last_score = score
+                    torch.save(model.module.state_dict(), model_path)
+                    saved_checkpoint = True
 
             dist.barrier()
+
+    if rank == 0 and not saved_checkpoint:
+        torch.save(model.module.state_dict(), model_path)
 
 
 def sample_batch(model, ddim, trajs, one_minus_alphas, steps, mean, std, device):
@@ -145,7 +177,10 @@ def main():
 
     ddim = DDIM(sampling_steps, device)
     alphas, alphas_bar_sqrt, one_minus_alphas_bar_sqrt = ddim.diffusion_config(train_steps)
-    data_loader, mean, std = dataloader_ddp(batch_size, device, dataset, args.mode)
+    one_minus_alphas = 1 - alphas
+    data_loader, val_loader, mean, std = dataloader_ddp(
+        batch_size, device, dataset, args.mode
+    )
     model_path = ref_checkpoint_path(dataset)
 
     model = RefModel(configs['model']['channel_size']).to(device)
@@ -154,7 +189,6 @@ def main():
     if args.mode != 'train':
         model.module.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
         model.eval()
-        one_minus_alphas = 1 - alphas
 
     logger = None
     if local_rank == 0:
@@ -167,8 +201,10 @@ def main():
 
     if args.mode == 'train':
         train(
-            model, ddim, data_loader, mean, std, alphas_bar_sqrt, one_minus_alphas_bar_sqrt, train_steps,
-            device, logger, model_path, configs['train']['lr'], configs['train']['epochs'],
+            model, ddim, data_loader, val_loader, mean, std,
+            alphas_bar_sqrt, one_minus_alphas_bar_sqrt, one_minus_alphas, train_steps,
+            device, logger, model_path, dataset,
+            configs['train']['lr'], configs['train']['epochs'],
         )
     elif args.mode == 'test':
         test(model, ddim, data_loader, mean, std, one_minus_alphas, train_steps, device, logger, dataset)
