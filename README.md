@@ -1,6 +1,6 @@
 # RoadSI
 
-Source code for the KDD 2027 submission: **Road-Guided Stochastic Interpolants for Refined Trajectory Generation**
+Source code for **Road-Guided Stochastic Interpolants for Refined Trajectory Generation**
 
 ## Quick Start
 
